@@ -27,6 +27,7 @@ logger = logging.getLogger("GLaDOS")
 
 # ==================== 配置 ====================
 CHECKIN_URL = "https://glados.cloud/api/user/checkin"
+CHALLENGE_URL = "https://glados.cloud/api/user/checkin/challenge"
 STATUS_URL = "https://glados.cloud/api/user/status"
 POINTS_URL = "https://glados.cloud/api/user/points"
 EXCHANGE_URL = "https://glados.cloud/api/user/exchange"
@@ -42,6 +43,11 @@ HEADERS_BASE = {
     # 此处无需（也不应）手动设置 content-type，否则与 requests 默认行为重复。
 }
 PAYLOAD = {"token": "glados.cloud"}
+# 签到 challenge（#26）：官网签到前需先 GET challenge 拿到一次性 nonce，
+# 等待 CHALLENGE_DELAY 秒后，将 sha256(f"{nonce}.{CHALLENGE_SUFFIX}") 作为 proof 随签到提交。
+# 缺少这一步会被服务端判定为自动签到，只发 1 积分。参数与官网前端当前实现保持一致。
+CHALLENGE_SUFFIX = "glados-observe-v1"
+CHALLENGE_DELAY = 2.6  # 秒；官网前端在 challenge 生成约 2.5 秒后才提交签到
 TIMEOUT = (5, 15)  # (连接超时, 读取超时)
 MAX_RETRY = 3
 RETRY_MIN_WAIT = 2.0
@@ -57,6 +63,22 @@ COOKIE_MASK_LENGTH = 10
 COOKIE_MIN_LENGTH = 24
 # 重复签到判定关键词（L5：提升为模块级常量，便于维护/国际化）
 REPEAT_KEYWORDS = ("repeat", "already", "重复", "已签到", "签到过", "请勿")
+# Cookie 会话字段的「结构」正则：任意前缀 + sess / sess.sig。
+# GLaDOS 早期使用 koa:sess，现网改签发 gld:sess；未来还可能再改名。
+# 因此校验「不认名字、只认结构」——只要存在 <任意前缀>:sess 与同前缀 :sess.sig 成对即通过，
+# 前缀改名时无需改动任何代码（一劳永逸）。
+_SESS_KEY_RE = re.compile(r"^(?P<prefix>[A-Za-z0-9_.-]+):sess$")
+_SIG_KEY_RE = re.compile(r"^(?P<prefix>[A-Za-z0-9_.-]+):sess\.sig$")
+# 服务端鉴权失败关键词：命中说明 Cookie 已失效/复制不完整，而非格式问题，
+# 需与「格式校验失败」区分，给出「重新获取 Cookie」的可操作提示。
+AUTH_FAIL_KEYWORDS = ("没有权限", "权限不足", "未登录", "登录已失效", "unauthorized", "forbidden", "invalid token")
+# Cookie 缺失/不合法时统一输出的期望格式说明（便于用户自查与在日志中直接定位）
+COOKIE_FORMAT_HINT = (
+    "期望 Cookie 格式（前缀任意，sess 与 sess.sig 必须成对出现）:\n"
+    "  gld:sess=xxxxxx; gld:sess.sig=yyyyyy   （现网签发）\n"
+    "  koa:sess=xxxxxx; koa:sess.sig=yyyyyy   （旧版签发）\n"
+    "获取方式：登录 https://glados.cloud → F12 → Application → Cookies → 复制完整 Cookie 值"
+)
 # 积分兑换计划（#9 功能请求）：消耗 points 积分兑换 days 天会员。
 # 仅当用户显式配置 EXCHANGE_PLAN 时才执行，默认不兑换，避免静默消耗积分。
 EXCHANGE_PLANS = {
@@ -168,17 +190,77 @@ def parse_earned_points(message: str) -> int:
     return int(m.group(1)) if m else 0
 
 
+def normalize_cookie(cookie: str) -> str:
+    """
+    归一化用户粘贴的 Cookie（不改变语义，只清理复制过程中混入的杂质）：
+
+      - 首尾空白；
+      - 首尾多余的引号（从 JSON/配置文件复制时常见，可能多层嵌套）；
+      - 误带的请求头名前缀 "Cookie:"（从开发者工具 Request Headers 整行复制时常见）。
+
+    注意：不会改写 koa:/gld: 等前缀，也不会重排字段，避免破坏可正常使用的 Cookie。
+    """
+    c = (cookie or "").strip()
+    while len(c) >= 2 and c[0] == c[-1] and c[0] in ('"', "'"):
+        c = c[1:-1].strip()
+    if c[:7].lower() == "cookie:":
+        c = c[7:].strip()
+    return c
+
+
+def parse_session_prefixes(cookie: str) -> Dict[str, Dict[str, bool]]:
+    """
+    解析 Cookie 中的会话字段，返回 {前缀: {"sess": bool, "sig": bool}}。
+
+    按 ; 拆分后对键名做精确正则匹配（<prefix>:sess / <prefix>:sess.sig），
+    不依赖任何单一硬编码前缀，因此 koa:/gld:/未来任意前缀天然兼容。
+    """
+    found: Dict[str, Dict[str, bool]] = {}
+    for part in (cookie or "").split(";"):
+        key = part.strip().split("=", 1)[0].strip()
+        if not key:
+            continue
+        # 先匹配 .sig 再匹配 sess，避免 "xxx:sess.sig" 被 :sess 误判
+        m_sig = _SIG_KEY_RE.match(key)
+        if m_sig:
+            found.setdefault(m_sig.group("prefix"), {}).setdefault("sig", True)
+            continue
+        m_sess = _SESS_KEY_RE.match(key)
+        if m_sess:
+            found.setdefault(m_sess.group("prefix"), {}).setdefault("sess", True)
+    return found
+
+
+def extract_session_prefix(cookie: str) -> Optional[str]:
+    """返回 Cookie 中「sess 与 sess.sig 成对」的会话前缀；无有效成对前缀时返回 None。"""
+    for prefix, flags in parse_session_prefixes(cookie).items():
+        if flags.get("sess") and flags.get("sig"):
+            return prefix
+    return None
+
+
 def validate_cookie(cookie: str) -> Tuple[bool, str]:
-    """验证 Cookie 是否包含必要字段（按 ; 拆分 key 精确校验，避免子串误判）"""
-    if not cookie or not cookie.strip():
-        return False, "Cookie 为空"
-    cookie = cookie.strip()
-    keys = {part.split("=", 1)[0].strip() for part in cookie.split(";") if part.strip()}
-    if "koa:sess" not in keys:
-        return False, "Cookie 缺少必要字段: koa:sess"
-    if "koa:sess.sig" not in keys:
-        return False, "Cookie 缺少必要字段: koa:sess.sig"
-    return True, ""
+    """
+    验证 Cookie 是否为合法的 GLaDOS 会话（结构校验，前缀无关）。
+
+    判据：存在任意前缀 P，使得 P:sess 与 P:sess.sig 同时存在且前缀一致。
+    这样 koa:/gld:/未来任意前缀均自动通过，改名不再需要改代码。
+    校验失败时返回的信息会点名「实际解析到的键名」，并附期望格式，便于快速定位。
+    """
+    cookie = normalize_cookie(cookie)
+    if not cookie:
+        return False, f"Cookie 为空。{COOKIE_FORMAT_HINT}"
+    groups = parse_session_prefixes(cookie)
+    # 收集成对 / 不成对的前缀，用于生成可诊断的错误信息
+    complete, incomplete = [], []
+    for prefix, flags in groups.items():
+        (complete if (flags.get("sess") and flags.get("sig")) else incomplete).append(prefix)
+    if complete:
+        return True, ""
+    actual = ", ".join(sorted(groups.keys())) or "（未解析到任何 :sess / :sess.sig 字段）"
+    if incomplete:
+        return False, f"Cookie 会话字段不成对：前缀 {incomplete} 缺少 sess 或 sess.sig；实际键名: {actual}。{COOKIE_FORMAT_HINT}"
+    return False, f"Cookie 缺少 <前缀>:sess 与 <前缀>:sess.sig 字段；实际键名: {actual}。{COOKIE_FORMAT_HINT}"
 
 
 def is_retryable(exc: Exception) -> bool:
@@ -511,10 +593,58 @@ def classify_checkin(code: Any, message: str) -> str:
     return "fail"
 
 
+def fetch_checkin_challenge(
+    session: requests.Session, headers: Dict[str, str]
+) -> Optional[Tuple[str, str]]:
+    """
+    获取签到 challenge 并计算 proof（#26），成功返回 (nonce, proof)。
+
+    流程与官网前端一致：GET CHALLENGE_URL → 等待 CHALLENGE_DELAY 秒 →
+    proof = sha256(f"{nonce}.{CHALLENGE_SUFFIX}")。
+    任何失败（网络异常、响应异常、缺少 nonce、ttl 不足）都返回 None，
+    由调用方回退旧协议提交，本函数不抛异常、不参与外层重试。
+    """
+    try:
+        r = session.get(CHALLENGE_URL, headers=headers, timeout=TIMEOUT)
+        r.raise_for_status()
+        j = require_json(r)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("获取签到 challenge 失败，将按旧协议提交: %s", e)
+        return None
+
+    if j.get("code") != 0:
+        logger.warning("签到 challenge 响应异常: code=%s message=%s", j.get("code"), j.get("message"))
+        return None
+    data = j.get("data") if isinstance(j.get("data"), dict) else {}
+    nonce = j.get("nonce") or data.get("nonce")
+    if not isinstance(nonce, str) or not nonce:
+        logger.warning("签到 challenge 未返回有效 nonce，将按旧协议提交")
+        return None
+
+    # ttl 单位为毫秒：等待时间必须落在有效期内，否则 nonce 提交时已过期
+    ttl = j.get("ttl", data.get("ttl"))
+    if isinstance(ttl, (int, float)) and not isinstance(ttl, bool):
+        if ttl <= CHALLENGE_DELAY * 1000:
+            logger.warning("签到 challenge ttl 过短(%s ms)，将按旧协议提交", ttl)
+            return None
+
+    time.sleep(CHALLENGE_DELAY)
+    proof = hashlib.sha256(f"{nonce}.{CHALLENGE_SUFFIX}".encode("utf-8")).hexdigest()
+    logger.info("已获取签到 challenge，等待 %.1f 秒后提交", CHALLENGE_DELAY)
+    return nonce, proof
+
+
 @retry_on_failure()
 def checkin_request(session: requests.Session, headers: Dict[str, str]) -> Dict[str, Any]:
-    """执行签到请求（带重试）"""
-    r = session.post(CHECKIN_URL, headers=headers, json=PAYLOAD, timeout=TIMEOUT)
+    """执行签到请求（带重试）。每次尝试都重新获取 challenge（nonce 为一次性使用）。"""
+    payload = dict(PAYLOAD)
+    challenge = fetch_checkin_challenge(session, headers)
+    if challenge:
+        nonce, proof = challenge
+        payload.update({"nonce": nonce, "proof": proof})
+    else:
+        logger.warning("未取得签到 challenge，按旧协议提交（可能只获得 1 积分）")
+    r = session.post(CHECKIN_URL, headers=headers, json=payload, timeout=TIMEOUT)
     r.raise_for_status()
     return require_json(r)  # 非 JSON 响应抛异常进入重试（M1）
 
@@ -580,7 +710,13 @@ def checkin_account(
         elif result == "repeat":
             status = "🔄 已签到"
         else:
-            status = f"❌ 失败({message})"
+            # 区分「服务端鉴权失败」与「其它业务失败」：鉴权失败通常是 Cookie 过期/
+            # 复制不完整，需要给出「重新获取 Cookie」的可操作提示，避免与格式问题混淆。
+            if any(kw in (message or "").lower() for kw in AUTH_FAIL_KEYWORDS):
+                status = f"❌ 鉴权失败({message}) → 请重新获取 Cookie"
+                logger.warning("账号 %d 鉴权失败，Cookie 可能已过期或复制不完整: %s", index, message)
+            else:
+                status = f"❌ 失败({message})"
 
         # 2. 查询账号状态（剩余天数、邮箱）
         try:
@@ -660,7 +796,8 @@ def checkin_account(
 def main() -> int:
     # H2：支持 ||| 或换行(\n)或 & 分隔多账号 Cookie；推荐使用 ||| 避免与 Cookie 值冲突
     raw = os.getenv("COOKIES", "")
-    cookies = [c.strip() for c in re.split(r"\|\|\||[&\n]", raw) if c.strip()]
+    # 先归一化（剥离空白/引号/"Cookie:" 头名）再过滤空串，避免粘贴杂质导致误判
+    cookies = [c for c in (normalize_cookie(x) for x in re.split(r"\|\|\||[&\n]", raw)) if c]
 
     # #9：积分兑换计划（可选，默认关闭；仅显式配置且值合法时启用，避免静默消耗积分）
     raw_plan = (os.getenv("EXCHANGE_PLAN") or os.getenv("GLADOS_EXCHANGE_PLAN") or "").strip()
@@ -702,6 +839,9 @@ def main() -> int:
                 if idx < len(cookies):
                     time.sleep(random.uniform(MIN_DELAY, MAX_DELAY))
                 continue
+
+            # 自诊断：打印识别到的会话前缀（前缀改名时一眼可见，不用翻日志）
+            logger.info("账号 %d 会话前缀识别为: %s:", idx, extract_session_prefix(cookie))
 
             logger.info("正在处理账号 %d/%d...", idx, len(cookies))
             acc = checkin_account(session, cookie, idx, exchange_plan)
